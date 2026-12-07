@@ -1,0 +1,4 @@
+import { ErrorRequestHandler } from 'express';
+import { ZodError } from 'zod';
+export class HttpError extends Error{constructor(public status:number,message:string){super(message);}}
+export const errorHandler:ErrorRequestHandler=(err,req,res,next)=>{if(res.headersSent){next(err);return;}if(err instanceof ZodError){res.status(400).json({ok:false,error:'Datos inválidos',details:err.issues.map(x=>({path:x.path,message:x.message}))});return;}if(err instanceof HttpError){res.status(err.status).json({ok:false,error:err.message});return;}if(err?.code==='ER_DUP_ENTRY'){res.status(409).json({ok:false,error:'Registro duplicado'});return;}if(err?.status===400){res.status(400).json({ok:false,error:'Solicitud inválida'});return;}console.error('Error interno',err?.code||err?.name);res.status(500).json({ok:false,error:'Error interno'});};

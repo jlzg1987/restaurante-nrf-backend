@@ -1,0 +1,11 @@
+import { Router } from 'express';
+import bcrypt from 'bcryptjs';
+import { z } from 'zod';
+import rateLimit from 'express-rate-limit';
+import { rows } from '../../database/pool';
+import { authenticate,token } from '../../middlewares/auth';
+import { HttpError } from '../../shared/errors';
+export const auth=Router();
+const dummy=bcrypt.hashSync('no-valid-user',12);
+auth.post('/login',rateLimit({windowMs:15*60*1000,limit:15}),async(req,res)=>{const b=z.object({email:z.string().email().max(254).transform(v=>v.toLowerCase()),password:z.string().min(1).max(72)}).parse(req.body);const [u]=await rows('SELECT CAST(id AS CHAR) id,nombre,email,password_hash,activo FROM usuarios WHERE email=?',[b.email]);const valid=await bcrypt.compare(b.password,u?.password_hash??dummy);if(!u||!u.activo||!valid)throw new HttpError(401,'Credenciales inválidas');res.json({ok:true,token:token(String(u.id)),usuario:{id:u.id,nombre:u.nombre,email:u.email}});});
+auth.get('/me',authenticate,async(req,res)=>{const [usuario]=await rows('SELECT CAST(id AS CHAR) id,nombre,email FROM usuarios WHERE id=?',[req.usuarioId!]);const accesos=await rows(`SELECT DISTINCT CAST(e.id AS CHAR) empresa_id,e.nombre empresa,CAST(s.id AS CHAR) sucursal_id,s.nombre sucursal FROM miembros m JOIN empresas e ON e.id=m.empresa_id AND e.activo=1 JOIN miembros_roles mr ON mr.empresa_id=m.empresa_id AND mr.miembro_id=m.id JOIN sucursales s ON s.empresa_id=e.id AND s.id=mr.sucursal_id AND s.activo=1 WHERE m.usuario_id=? AND m.activo=1`,[req.usuarioId!]);res.json({ok:true,usuario,accesos});});

@@ -1,0 +1,11 @@
+import express from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+import { env } from './config/env';
+import { pool } from './database/pool';
+import { qrPublic } from './modules/administracion/qr';
+import { auth } from './modules/auth/routes';
+import { operacion } from './modules/administracion/operacion';
+import { admin } from './modules/administracion/routes';
+import { errorHandler } from './shared/errors';
+export const app=express();app.disable('x-powered-by');app.use(helmet());app.use(cors({origin:env.CORS_ORIGIN}));app.use(express.json({limit:'256kb'}));app.get('/api/v1/health',async(_req,res)=>{try{await pool.query('SELECT 1');res.json({ok:true,service:'restaurante-nrf',version:'0.1.0',database:'online'});}catch{res.status(503).json({ok:false,database:'offline'});}});app.use('/api/v1/publico/qr',qrPublic);app.use('/api/v1/auth',auth);app.use('/api/v1/admin',admin);app.use('/api/v1/operacion',operacion);app.use((_req,res)=>{res.status(404).json({ok:false,error:'Ruta no encontrada'});});app.use(errorHandler);

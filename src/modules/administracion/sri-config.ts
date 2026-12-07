@@ -1,0 +1,17 @@
+import {createCipheriv,createDecipheriv,randomBytes,createHmac} from 'node:crypto';
+import {z} from 'zod';
+import {Context} from '../../middlewares/auth';
+import {rows} from '../../database/pool';
+import {scope,fail} from './caja';
+export const cfgSchema=z.object({url:z.string().url().max(500),apiKey:z.string().min(1).max(2048),emisorId:z.number().int().positive().safe(),puntoEmisionId:z.number().int().positive().safe(),permitirProduccion:z.boolean().default(false)}).strict();
+export type Config=z.infer<typeof cfgSchema>;
+// Fixed internal destinations: do not turn the configuration form into a generic HTTP proxy.
+export function trustedUrl(value:string){const u=new URL(value);const canonical=u.href.replace(/\/+$/,'');const internal=['http://127.0.0.1:3100','http://10.10.10.1:3100'].includes(canonical);if(u.username||u.password||u.search||u.hash||!internal)return fail('Motor no autorizado. Use 127.0.0.1:3100 (VPS) o 10.10.10.1:3100 (WireGuard)',400);return canonical;}
+function key(){const k=process.env.SRI_CONFIG_KEY;if(k){if(!/^[a-fA-F0-9]{64}$/.test(k))return fail('SRI_CONFIG_KEY inválida',503);return Buffer.from(k,'hex');}const jwt=process.env.JWT_SECRET;if(!jwt||jwt.length<32)return fail('JWT_SECRET inválido',503);return createHmac('sha256',jwt).update('restaurante-nrf/sri-config/v1').digest();}
+const aad=(x:Context)=>Buffer.from(`sri:${x.empresaId}:${x.sucursalId}`);
+export function seal(x:Context,value:string){const iv=randomBytes(12),c=createCipheriv('aes-256-gcm',key(),iv);c.setAAD(aad(x));const enc=Buffer.concat([c.update(value,'utf8'),c.final()]);return [iv,c.getAuthTag(),enc].map(v=>v.toString('base64')).join('.');}
+export function unseal(x:Context,value:string){const parts=value.split('.');if(parts.length!==3)return fail('Configuración cifrada inválida',503);try{const [iv,tag,enc]=parts.map(p=>Buffer.from(p,'base64'));const d=createDecipheriv('aes-256-gcm',key(),iv!);d.setAAD(aad(x));d.setAuthTag(tag!);return Buffer.concat([d.update(enc!),d.final()]).toString('utf8');}catch{return fail('No se pudo descifrar la configuración SRI',503);}}
+export async function stored(x:Context){const [r]=await rows('SELECT valor FROM configuraciones WHERE empresa_id=? AND sucursal_id=? AND clave=\'sri.motor\'',scope(x));if(!r)return null;const v=typeof r.valor==='string'?JSON.parse(r.valor):r.valor;return v as {url:string;apiKeyEncrypted:string;emisorId:number;puntoEmisionId:number;permitirProduccion:boolean;activo:boolean};}
+export function legacy(x:Context){try{return cfgSchema.parse(JSON.parse(process.env.SRI_MOTOR_CONFIG||'{}')[`${x.empresaId}:${x.sucursalId}`]);}catch{return null;}}
+export async function config(x:Context):Promise<Config>{const r=await stored(x);if(r){if(!r.activo)return fail('Motor SRI inactivo',409);return cfgSchema.parse({url:trustedUrl(r.url),apiKey:unseal(x,r.apiKeyEncrypted),emisorId:r.emisorId,puntoEmisionId:r.puntoEmisionId,permitirProduccion:r.permitirProduccion});}const c=legacy(x);if(!c)return fail('Motor SRI no configurado para esta sucursal',503);return {...c,url:trustedUrl(c.url)};}
+export async function motor(c:Config,path:string,method='GET',body?:unknown){try{const multipart=body instanceof FormData;return await fetch(trustedUrl(c.url)+'/api/v1'+path,{method,headers:{'X-API-Key':c.apiKey,...(multipart?{}:{'Content-Type':'application/json'})},body:body===undefined?undefined:multipart?body:JSON.stringify(body),signal:AbortSignal.timeout(60000),redirect:'error'});}catch{return fail('No se pudo contactar al Motor SRI; consulte antes de reintentar',502);}}
