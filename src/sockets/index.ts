@@ -4,7 +4,7 @@ import { env } from '../config/env';
 import { context,id,verify } from '../middlewares/auth';
 import { changes,room } from './events';
 export function sockets(server:HttpServer){
- const io=new Server(server,{cors:{origin:env.CORS_ORIGIN},allowRequest:(req,cb)=>cb(null,req.headers.origin===env.CORS_ORIGIN),maxHttpBufferSize:16384});
+ const io=new Server(server,{cors:{origin:env.CORS_ORIGIN},allowRequest:(req,cb)=>cb(null,typeof req.headers.origin === 'string' && env.CORS_ORIGIN.includes(req.headers.origin)),maxHttpBufferSize:16384});
  io.use(async(socket,next)=>{try{const a=socket.handshake.auth;socket.data.ctx=await context(verify(String(a.token)),id.parse(a.empresaId),id.parse(a.sucursalId));next();}catch{next(new Error('Acceso denegado'));}});
  const publish=(x:{empresaId:string;sucursalId:string})=>{io.to(room(x)).emit('datos:cambio');};changes.on('committed',publish);
  server.once('close',()=>changes.off('committed',publish));

@@ -1,3 +1,6 @@
+import {platoImagenUpload,validatePlatoImage} from './plato-imagenes';
+import {vigente,disponible,fechaOperativa} from './menu-vigencia';
+import {resumen} from './resumen';
 import {comercial} from './comercial';
 import {indicadores} from './indicadores';
 import { RowDataPacket } from 'mysql2/promise';
@@ -16,6 +19,8 @@ import { abasto } from './abasto';
 import { qrAdmin } from './qr';
 import { servicio } from './servicio';
 export const operacion=Router(); operacion.use(authenticate,tenant);
+operacion.use('/platos/imagen',platoImagenUpload);
+operacion.use('/resumen',resumen);
 operacion.use('/servicio',servicio);
 operacion.use('/comercial',comercial);
 operacion.use('/indicadores',indicadores);
@@ -27,18 +32,20 @@ operacion.use('/agenda',agenda);
 function validator(t:string): z.ZodTypeAny {
  if(t.startsWith('id:')) return id;
  if(t.startsWith('enum:')) return z.string().refine(v=>t.slice(5).split(',').includes(v));
- switch(t){case 'n':return z.string().trim().min(1).max(160);case 'short':return z.string().trim().min(1).max(50);case 'unit':return z.string().trim().min(1).max(20);case 'shortopt':return z.string().max(30).nullable().optional();case 'email':return z.string().email().max(254).nullable().optional();case 's':return z.string().max(2000).nullable().optional();case 'money':return z.string().regex(/^\d{1,10}(\.\d{1,4})?$/);case 'int':return z.number().int().min(1).max(65535);case 'bool':return z.boolean();case 'date':return z.string().regex(/^\d{4}-\d{2}-\d{2}$/);default:throw new Error('Tipo desconocido');}
+ switch(t){case 'n':return z.string().trim().min(1).max(160);case 'short':return z.string().trim().min(1).max(50);case 'unit':return z.string().trim().min(1).max(20);case 'shortopt':return z.string().max(30).nullable().optional();case 'email':return z.string().email().max(254).nullable().optional();case 's':return z.string().max(2000).nullable().optional();case 'money':return z.string().regex(/^\d{1,10}(\.\d{1,4})?$/);case 'int':return z.number().int().min(1).max(65535);case 'bool':return z.boolean();case 'menudate':return z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable();case 'weekmask':return z.number().int().min(0).max(127);case 'date':return z.string().regex(/^\d{4}-\d{2}-\d{2}$/);default:throw new Error('Tipo desconocido');}
 }
 for(const c of catalogos){
  const scope=c.scope==='sucursal'; const where='empresa_id=?'+(scope?' AND sucursal_id=?':'');
- operacion.get('/'+c.key,requirePermission(c.key+'.leer'),async(req,res)=>{const x=req.ctx!;res.json({ok:true,data:await rows(`SELECT ${c.columns.join(',')} FROM ${c.key} WHERE ${where} ORDER BY id DESC LIMIT 200`,scope?[x.empresaId,x.sucursalId]:[x.empresaId])});});
+ operacion.get('/'+c.key,requirePermission(c.key+'.leer'),async(req,res)=>{const x=req.ctx!;if(c.key==='platos'){res.json({ok:true,data:await rows('SELECT p.id,p.categoria_id,p.nombre,p.descripcion,p.imagen_url,p.precio,cat.nombre categoria FROM platos p JOIN categorias_menu cat ON cat.empresa_id=p.empresa_id AND cat.id=p.categoria_id WHERE p.empresa_id=? ORDER BY p.id DESC LIMIT 200',[x.empresaId])});return;}res.json({ok:true,data:await rows(`SELECT ${c.columns.join(',')} FROM ${c.key} WHERE ${where} ORDER BY id DESC LIMIT 200`,scope?[x.empresaId,x.sucursalId]:[x.empresaId])});});
  if(!c.fields.length)continue;
  const shape:Record<string,z.ZodTypeAny>={};for(const field of c.fields)shape[field.key]=validator(field.type);
- operacion.post('/'+c.key,requirePermission(c.key+'.crear'),async(req,res)=>{const x=req.ctx!;const data=z.object(shape).strict().parse(req.body);const values:(string|number|null)[]=[x.empresaId];const keys=['empresa_id'];if(scope){keys.push('sucursal_id');values.push(x.sucursalId);}for(const field of c.fields){keys.push(field.key);const v=data[field.key];values.push(typeof v==='boolean'?Number(v):v??null);}
+ const schema=z.object(shape).strict().superRefine((d,ctx)=>{if(c.key!=='menus_diarios')return;const valid=d.modalidad==='DIARIO'?typeof d.fecha==='string'&&d.dias_semana===0:d.fecha===null&&(d.modalidad==='PERMANENTE'?d.dias_semana===0:d.dias_semana>=1);if(!valid)ctx.addIssue({code:'custom',message:'Configure la fecha o los días correspondientes a la modalidad'});if(typeof d.fecha==='string'){const dt=new Date(d.fecha+'T00:00:00Z');if(!Number.isFinite(dt.getTime())||dt.toISOString().slice(0,10)!==d.fecha)ctx.addIssue({code:'custom',message:'Fecha inválida'});}});
+ operacion.post('/'+c.key,requirePermission(c.key+'.crear'),async(req,res)=>{const x=req.ctx!;const data=schema.parse(req.body);if(c.key==='platos')validatePlatoImage(data.imagen_url,x.empresaId);const values:(string|number|null)[]=[x.empresaId];const keys=['empresa_id'];if(scope){keys.push('sucursal_id');values.push(x.sucursalId);}for(const field of c.fields){keys.push(field.key);const v=data[field.key];values.push(typeof v==='boolean'?Number(v):v??null);}
  if(c.key==='mesas'){keys.push('estado','qr_token_hash');values.push('DISPONIBLE',createHash('sha256').update(randomBytes(32)).digest('hex'));}
  const newId=await transaction(async conn=>{const rid=await insert(conn,`INSERT INTO ${c.key} (${keys.join(',')}) VALUES (${keys.map(()=>'?').join(',')})`,values);await audit(conn,x,'CREAR',c.key,rid,null,data);return rid;});res.status(201).json({ok:true,id:newId});});
  operacion.put('/'+c.key+'/:id',requirePermission(c.key+'.editar'),async(req,res)=>{
-  const x=req.ctx!, rid=id.parse(req.params.id), data=z.object(shape).strict().parse(req.body);
+  const x=req.ctx!, rid=id.parse(req.params.id), data=schema.parse(req.body);
+  if(c.key==='platos')validatePlatoImage(data.imagen_url,x.empresaId);
   const args=scope?[x.empresaId,x.sucursalId,rid]:[x.empresaId,rid];
   const keys=c.fields.map(f=>f.key);const vals=keys.map(k=>{const v=data[k];return typeof v==='boolean'?Number(v):v??null;});
   await transaction(async conn=>{const [before]=await conn.execute<RowDataPacket[]>(`SELECT ${c.columns.join(',')} FROM ${c.key} WHERE ${where} AND id=? FOR UPDATE`,args);
@@ -55,11 +62,26 @@ for(const c of catalogos){
 operacion.get('/dashboard',requirePermission('dashboard.leer'),async(req,res)=>{const x=req.ctx!;const data=await rows(`SELECT (SELECT COUNT(*) FROM mesas WHERE empresa_id=? AND sucursal_id=?) mesas,(SELECT COUNT(*) FROM pedidos WHERE empresa_id=? AND sucursal_id=?) pedidos,(SELECT COUNT(*) FROM reservas WHERE empresa_id=? AND sucursal_id=?) reservas,(SELECT COUNT(*) FROM cuentas WHERE empresa_id=? AND sucursal_id=? AND estado='ABIERTA') cuentas_abiertas`,Array.from({length:4},()=>[x.empresaId,x.sucursalId]).flat());res.json({ok:true,data:data[0]});});
 
 // Composición del menú diario. No modifica existencias de inventario.
-const menuBody=z.object({plato_id:id,estacion_id:id.nullable(),precio:z.string().regex(/^\d{1,10}(\.\d{1,4})?$/),disponible:z.boolean()}).strict();
+const menuBody=z.object({plato_id:id,estacion_id:id.nullable(),precio:z.string().regex(/^\d{1,10}(\.\d{1,4})?$/),disponible:z.literal(true)}).strict();
+// La disponibilidad operativa pertenece al rol Cocina, no al editor de catálogo.
+const cocinaRoleSQL=`SELECT r.id FROM miembros_roles mr JOIN roles r ON r.empresa_id=mr.empresa_id AND r.id=mr.rol_id WHERE mr.empresa_id=? AND mr.sucursal_id=? AND mr.miembro_id=? AND LOWER(TRIM(r.nombre))='cocina' LIMIT 1`;
 operacion.get('/menus_diarios/:menuId/platos',requirePermission('menus_diarios.leer'),async(req,res)=>{
  const x=req.ctx!, menu=id.parse(req.params.menuId);
- const found=await rows('SELECT id FROM menus_diarios WHERE empresa_id=? AND sucursal_id=? AND id=?',[x.empresaId,x.sucursalId,menu]);if(!found.length)throw new HttpError(404,'Menú no encontrado');
- res.json({ok:true,data:await rows(`SELECT mp.id,mp.plato_id,p.nombre,mp.estacion_id,e.nombre estacion,mp.precio,mp.disponible FROM menus_platos mp JOIN menus_diarios m ON m.empresa_id=mp.empresa_id AND m.id=mp.menu_id JOIN platos p ON p.empresa_id=mp.empresa_id AND p.id=mp.plato_id LEFT JOIN estaciones e ON e.empresa_id=mp.empresa_id AND e.id=mp.estacion_id WHERE m.empresa_id=? AND m.sucursal_id=? AND m.id=? ORDER BY p.nombre`,[x.empresaId,x.sucursalId,menu])});
+ const found=await rows(`SELECT id,nombre,modalidad,dias_semana,DATE_FORMAT(fecha,'%Y-%m-%d') fecha,activo,DATE_FORMAT(${fechaOperativa},'%Y-%m-%d') fecha_operativa,${vigente()} editable_hoy FROM menus_diarios m WHERE empresa_id=? AND sucursal_id=? AND id=?`,[x.empresaId,x.sucursalId,menu]);if(!found.length)throw new HttpError(404,'Menú no encontrado');
+ const rolCocina=(await rows(cocinaRoleSQL,[x.empresaId,x.sucursalId,x.miembroId])).length>0;
+ const permisoCocina=x.permisos.has('comandas.preparar');
+ const cocina=rolCocina&&permisoCocina;
+ const data=await rows(`SELECT mp.id,mp.plato_id,p.nombre,p.descripcion,p.imagen_url,cat.nombre categoria,mp.estacion_id,e.nombre estacion,mp.precio,${disponible()} disponible,(p.activo=1 AND cat.activo=1 AND (mp.estacion_id IS NULL OR e.activo=1)) habilitado_catalogo FROM menus_platos mp JOIN menus_diarios m ON m.empresa_id=mp.empresa_id AND m.id=mp.menu_id JOIN platos p ON p.empresa_id=mp.empresa_id AND p.id=mp.plato_id JOIN categorias_menu cat ON cat.empresa_id=p.empresa_id AND cat.id=p.categoria_id LEFT JOIN estaciones e ON e.empresa_id=mp.empresa_id AND e.id=mp.estacion_id AND e.sucursal_id=m.sucursal_id WHERE m.empresa_id=? AND m.sucursal_id=? AND m.id=? ORDER BY cat.nombre,p.nombre`,[x.empresaId,x.sucursalId,menu]);
+ res.json({ok:true,data,menu:found[0],rol_cocina:rolCocina,permiso_preparar:permisoCocina,puede_cambiar_disponibilidad:cocina&&Number(found[0]!.editable_hoy)===1});
+});
+operacion.patch('/menus_diarios/:menuId/platos/:id/disponibilidad',requirePermission('menus_diarios.leer'),requirePermission('comandas.preparar'),async(req,res)=>{
+ const x=req.ctx!,menu=id.parse(req.params.menuId),rid=id.parse(req.params.id),d=z.object({disponible:z.boolean()}).strict().parse(req.body);
+ await transaction(async c=>{
+  const [roles]=await c.execute<RowDataPacket[]>(cocinaRoleSQL,[x.empresaId,x.sucursalId,x.miembroId]);if(!roles.length)throw new HttpError(403,'Solo el rol Cocina puede cambiar la disponibilidad');
+  const [r]=await c.execute<RowDataPacket[]>(`SELECT ${disponible()} disponible,${vigente()} editable_hoy FROM menus_platos mp JOIN menus_diarios m ON m.empresa_id=mp.empresa_id AND m.id=mp.menu_id WHERE m.empresa_id=? AND m.sucursal_id=? AND m.id=? AND mp.id=? FOR UPDATE`,[x.empresaId,x.sucursalId,menu,rid]);if(!r.length)throw new HttpError(404,'Plato del menú no encontrado');if(Number(r[0]!.editable_hoy)!==1)throw new HttpError(409,'Solo se puede cambiar el menú activo de hoy');
+  if(Boolean(Number(r[0]!.disponible))===d.disponible)return;
+  await c.execute(`UPDATE menus_platos SET disponible=?,fecha_agotado=IF(?=1,NULL,${fechaOperativa}) WHERE empresa_id=? AND menu_id=? AND id=?`,[Number(d.disponible),Number(d.disponible),x.empresaId,menu,rid]);await audit(c,x,'DISPONIBILIDAD','menus_platos',rid,{disponible:Boolean(Number(r[0]!.disponible)),menu_id:menu},{disponible:d.disponible,menu_id:menu});
+ });res.json({ok:true,id:rid});
 });
 operacion.post('/menus_diarios/:menuId/platos',requirePermission('menus_diarios.editar'),async(req,res)=>{
  const x=req.ctx!,menu=id.parse(req.params.menuId),d=menuBody.parse(req.body);
@@ -71,7 +93,7 @@ operacion.post('/menus_diarios/:menuId/platos',requirePermission('menus_diarios.
  });res.status(201).json({ok:true,id:rid});
 });
 operacion.patch('/menus_diarios/:menuId/platos/:id',requirePermission('menus_diarios.editar'),async(req,res)=>{
- const x=req.ctx!,menu=id.parse(req.params.menuId),rid=id.parse(req.params.id),d=menuBody.omit({plato_id:true}).partial().strict().refine(v=>Object.keys(v).length>0).parse(req.body);
+ const x=req.ctx!,menu=id.parse(req.params.menuId),rid=id.parse(req.params.id),d=menuBody.omit({plato_id:true,disponible:true}).partial().strict().refine(v=>Object.keys(v).length>0).parse(req.body);
  await transaction(async c=>{
   const [r]=await c.execute<RowDataPacket[]>('SELECT mp.* FROM menus_platos mp JOIN menus_diarios m ON m.empresa_id=mp.empresa_id AND m.id=mp.menu_id WHERE m.empresa_id=? AND m.sucursal_id=? AND m.id=? AND mp.id=? FOR UPDATE',[x.empresaId,x.sucursalId,menu,rid]);if(!r.length)throw new HttpError(404,'Plato del menú no encontrado');
   if(d.estacion_id){const [e]=await c.execute<RowDataPacket[]>('SELECT id FROM estaciones WHERE empresa_id=? AND sucursal_id=? AND id=?',[x.empresaId,x.sucursalId,d.estacion_id]);if(!e.length)throw new HttpError(400,'Estación no válida');}

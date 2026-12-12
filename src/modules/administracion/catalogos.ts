@@ -96,7 +96,7 @@ export const catalogos = [
   },
   {
     "key": "menus_diarios",
-    "title": "Menú diario",
+    "title": "Menús y carta",
     "scope": "sucursal",
     "fields": [
       {
@@ -105,15 +105,33 @@ export const catalogos = [
         "type": "n"
       },
       {
+        "key": "modalidad",
+        "label": "Modalidad",
+        "type": "enum:DIARIO,PERMANENTE,PROGRAMADO"
+      },
+      {
         "key": "fecha",
         "label": "Fecha",
-        "type": "date"
+        "type": "menudate"
+      },
+      {
+        "key": "dias_semana",
+        "label": "Días de la semana",
+        "type": "weekmask"
+      },
+      {
+        "key": "activo",
+        "label": "Activo",
+        "type": "bool"
       }
     ],
     "columns": [
       "id",
       "nombre",
-      "fecha"
+      "modalidad",
+      "fecha",
+      "dias_semana",
+      "activo"
     ]
   },
   {
