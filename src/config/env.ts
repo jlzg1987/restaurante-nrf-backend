@@ -20,6 +20,10 @@ export const env = z.object({
             } catch { return false; }
         }, 'Debe ser un origen HTTP(S) sin ruta ni barra final')).min(1)
     ),
+    DANTE_SUPPORT_ENABLED: z.enum(['true','false']).default('false').transform(v=>v==='true'),
+    DANTE_CORE_BASE_URL: z.string().optional(),
+    DANTE_NRF_SERVICE_KEY: z.string().optional(),
+    RESTAURANTE_NRF_SERVICE_KEY: z.string().optional(),
     RESEND_API_KEY: z.string().min(1).optional(),
     MAIL_FROM: z.string().trim().min(1).optional(),
 }).parse(process.env);

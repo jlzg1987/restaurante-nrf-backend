@@ -4,12 +4,15 @@ import { env } from './config/env';
 import { pool } from './database/pool';
 import { sockets } from './sockets';
 import {startMarketplaceWorker} from './modules/administracion/marketplace-worker';
+import {startDanteSupportWorker} from './modules/dante/support-worker';
+let stopDante:()=>void=()=>{};
 let stopMarketplace:()=>void=()=>{};
 const server = createServer(app);
 const io = sockets(server);
 async function start() {
     await pool.query('SELECT 1');
     stopMarketplace=startMarketplaceWorker();
+    stopDante=startDanteSupportWorker();
     server.listen(env.PORT, env.HOST, () => console.log(`Restaurante NRF C01: http://${env.HOST}:${env.PORT}`));
 }
 start().catch((e) => {
@@ -20,6 +23,7 @@ function stop() {
     if (closing) return;
     closing = true;
     stopMarketplace();
+    stopDante();
     io.close(() => {
         void pool.end().finally(() => process.exit(0));
     });

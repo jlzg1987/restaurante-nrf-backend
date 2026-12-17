@@ -30,7 +30,7 @@ saasPayphoneTenant.get('/opciones',async(req,res)=>{
  const e=req.ctx!.empresaId;
  const [cfg]=await rows('SELECT activo,iva FROM saas_payphone_config WHERE id=1');
  const [s]=await rows("SELECT CAST(id AS CHAR) id,CAST(plan_id AS CHAR) plan_id,periodicidad,precio,moneda,plan_snapshot,CASE WHEN estado='CANCELADA' THEN estado WHEN vencimiento<=UTC_TIMESTAMP(6) THEN 'VENCIDA' ELSE estado END estado FROM saas_suscripciones WHERE empresa_id=?",[e]);
- const planes=await rows("SELECT CAST(id AS CHAR) id,nombre,descripcion,precio_mensual,precio_anual,max_sucursales,max_usuarios,max_mesas,(SELECT GROUP_CONCAT(modulo ORDER BY modulo SEPARATOR ',') FROM saas_plan_modulos WHERE plan_id=saas_planes.id) modulos_csv FROM saas_planes WHERE activo=1 AND visible=1 AND moneda='USD' ORDER BY CASE codigo WHEN 'BASICO' THEN 1 WHEN 'PROFESIONAL' THEN 2 WHEN 'PREMIUM' THEN 3 ELSE 4 END,nombre");
+ const planes:Record<string,unknown>[]=await rows("SELECT CAST(id AS CHAR) id,nombre,descripcion,precio_mensual,precio_anual,max_sucursales,max_usuarios,max_mesas,(SELECT GROUP_CONCAT(modulo ORDER BY modulo SEPARATOR ',') FROM saas_plan_modulos WHERE plan_id=saas_planes.id) modulos_csv FROM saas_planes WHERE activo=1 AND visible=1 AND moneda='USD' ORDER BY CASE codigo WHEN 'BASICO' THEN 1 WHEN 'PROFESIONAL' THEN 2 WHEN 'PREMIUM' THEN 3 ELSE 4 END,nombre");
  const renovacion=s?.estado==='ACTIVA';
  const anualAnticipado=renovacion&&s.periodicidad==='MENSUAL';
  // Preserve the contracted snapshot for ordinary renewals; annual conversion uses the published catalog.
