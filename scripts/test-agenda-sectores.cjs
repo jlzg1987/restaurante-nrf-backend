@@ -1,0 +1,32 @@
+// Handler tests with simulated DB and validation. Run after npm run build.
+const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const source=fs.readFileSync(require.resolve('../dist/modules/administracion/reservas-delivery.js'),'utf8');
+const sector='9ee97a0e-1611-4a4b-9243-69306068395f';
+const cfg={delivery:true,modo_tarifa:'SECTOR',tarifa_centavos:0,sectores:[{id:sector,nombre:'Tachina',tarifa_centavos:400}]};
+const x={empresaId:'2',sucursalId:'3',miembroId:'4',usuarioId:'5',permisos:new Set(['caja.leer','reservas.leer','delivery.gestionar','pedidos.autorizar','clientes.leer'])};
+function fixture(config=cfg){
+ const handlers={},writes=[],reads=[];const chain=new Proxy(function(){},{get:(_t,k)=>k==='parse'?v=>v:chain,apply:()=>chain});
+ const router={use:()=>{},get:(p,...h)=>handlers['GET '+p]=h,post:(p,...h)=>handlers['POST '+p]=h,put:(p,...h)=>handlers['PUT '+p]=h};
+ const check=(sql,args)=>assert.equal((sql.match(/\?/g)||[]).length,args.length,sql);
+ const rows=async(sql,args)=>{check(sql,args);reads.push({sql,args});if(sql.includes('JSON_UNQUOTE(valor)'))return [{token:'abc'}];if(sql.includes('FROM configuraciones'))return [{valor:config}];return [];};
+ const q=async(c,sql,args)=>{check(sql,args);reads.push({sql,args});if(sql.includes('FROM configuraciones'))return [{valor:config}];if(sql.includes('FROM menus_platos'))return [{plato_id:'8',nombre:'Caldo',precio:'5.00'}];return [];};
+ const conn={execute:async(sql,args)=>{check(sql,args);writes.push({sql,args});}};
+ const deps={'./marketplace-config':{MARKETPLACE_KEY:'marketplace_b03',marketplaceSchema:{safeParse:v=>v?{success:true,data:v}:{success:false}}},'./delivery-regularizacion':{},'./delivery-remuneracion':{},'./historial-repartidor':{},'./repartidores':{},'./payphone-reservas':{},'node:crypto':require('node:crypto'),'express-rate-limit':()=>{},'./menu-vigencia':{vigente:()=> '1=1',disponible:()=> '1=1'},'express':{Router:()=>router},'zod':{z:chain},'../../middlewares/auth':{id:chain,requirePermission:p=>p},'../../database/pool':{rows,insert:async(c,sql,args)=>{await c.execute(sql,args);return String(writes.length+20);}},'../auditoria/service':{audit:async()=>{}},'./caja':{transaction:fn=>fn(conn),q,scope:x=>[x.empresaId,x.sucursalId],fail:(m,status)=>{throw Object.assign(Error(m),{status});}},'./servicio':{notify:async()=>{}},'./sri-config':{},'./sri':{fiscalInput:chain}};
+ vm.runInNewContext(source,{exports:{},require:n=>{if(!(n in deps))throw Error(n);return deps[n];}});
+ async function call(route,req={}){let result;const res={status:()=>res,set:()=>res,json:v=>{result=v;}};await handlers[route].at(-1)({ctx:x,query:{},...req},res);return result;}
+ return {handlers,writes,reads,call};
+}
+const order={tipo:'DELIVERY',direccion:'Calle 25',sector_id:sector,tarifa:'4.00',clave:'abc',items:[{menu_plato_id:'9',cantidad:1}]};
+test('sectores consultados por empresa y sucursal desde marketplace',async()=>{const f=fixture();const r=await f.call('GET /sectores');assert.equal(r.data.sectores[0].tarifa_centavos,400);assert.deepEqual([...f.reads[0].args],['2','3','marketplace_b03']);assert.ok(f.handlers['GET /sectores'].includes('delivery.leer'));});
+test('caja puede leer enlace; solo configuración puede cambiarlo',async()=>{const f=fixture();assert.equal((await f.call('GET /portal')).data.token,'abc');await assert.rejects(f.call('GET /portal',{ctx:{...x,permisos:new Set(['reservas.leer'])}}),/Permiso insuficiente/);assert.ok(f.handlers['POST /portal'].includes('agenda.configurar'));});
+test('búsqueda de clientes usa empresa y escapa comodines',async()=>{const f=fixture();await f.call('GET /externos/clientes',{query:{q:'AB%_!'}});assert.deepEqual([...f.reads[0].args],['2','%AB!%!_!!%','%AB!%!_!!%']);assert.ok(f.handlers['GET /externos/clientes'].includes('clientes.leer'));assert.match(f.reads[0].sql,/LIMIT 30/);});
+test('delivery manual guarda la tarifa de sector y conserva su nombre en la dirección',async()=>{const f=fixture();await f.call('POST /externos',{body:order});const r=f.writes.find(w=>w.sql.includes('INSERT INTO entregas'));assert.equal(r.args[2],null);assert.equal(r.args[3],'Tachina · Calle 25');assert.equal(r.args[4],'4.0000');});
+test('rechaza precio manipulado o cambiado antes de crear pedido',async()=>{const f=fixture();await assert.rejects(f.call('POST /externos',{body:{...order,tarifa:'1'}}),/tarifa cambió/);assert.equal(f.writes.length,0);});
+test('rechaza sector ajeno',async()=>{const f=fixture();await assert.rejects(f.call('POST /externos',{body:{...order,sector_id:'otro'}}),/sector válido/);assert.equal(f.writes.length,0);});
+test('tarifa fija se toma de la misma configuración',async()=>{const f=fixture({...cfg,modo_tarifa:'FIJA',tarifa_centavos:350});await f.call('POST /externos',{body:{...order,sector_id:undefined,tarifa:'3.50'}});assert.equal(f.writes.find(w=>w.sql.includes('INSERT INTO entregas')).args[4],'3.5000');});
+test('retiro no consulta ni cobra envío',async()=>{const f=fixture();await f.call('POST /externos',{body:{...order,tipo:'RETIRO',sector_id:undefined,tarifa:undefined}});assert.equal(f.writes.find(w=>w.sql.includes('INSERT INTO entregas')).args[4],'0');assert.ok(!f.reads.some(r=>r.sql.includes('FROM configuraciones')));});
+test('delivery deshabilitado no genera pedido',async()=>{const f=fixture({...cfg,delivery:false});await assert.rejects(f.call('POST /externos',{body:order}),/Configure la entrega/);assert.equal(f.writes.length,0);});
+
+test('delivery manual persiste ubicación compartida separada de la dirección',async()=>{const f=fixture();const location='https://maps.app.goo.gl/abc123';await f.call('POST /externos',{body:{...order,ubicacion_compartida:location}});const r=f.writes.find(w=>w.sql.includes('INSERT INTO entregas'));assert.match(r.sql,/ubicacion_compartida/);assert.equal(r.args[3],'Tachina · Calle 25');assert.equal(r.args[5],location);});
+test('retiro no admite ubicación compartida',async()=>{const f=fixture();await assert.rejects(f.call('POST /externos',{body:{...order,tipo:'RETIRO',sector_id:undefined,tarifa:undefined,ubicacion_compartida:'0.95,-79.62'}}),/Ubicación solo disponible/);assert.equal(f.writes.length,0);});
+test('delivery sin ubicación compartida mantiene compatibilidad',async()=>{const f=fixture();await f.call('POST /externos',{body:order});assert.equal(f.writes.find(w=>w.sql.includes('INSERT INTO entregas')).args[5],null);});

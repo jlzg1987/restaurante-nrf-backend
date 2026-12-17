@@ -1,0 +1,32 @@
+import {Router} from 'express';
+import {z} from 'zod';
+import type {RowDataPacket} from 'mysql2/promise';
+import {id,requirePermission} from '../../middlewares/auth';
+import {rows,transaction,insert} from '../../database/pool';
+import {audit} from '../auditoria/service';
+import {HttpError} from '../../shared/errors';
+export const gastos=Router();
+const categories=['ARRIENDO','SERVICIOS','NOMINA','TRANSPORTE','MANTENIMIENTO','LIMPIEZA','PUBLICIDAD','IMPUESTOS','OTROS'] as const;
+const date=z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(s=>{const d=new Date(s+'T00:00:00Z');return Number.isFinite(d.getTime())&&d.toISOString().slice(0,10)===s&&s>='2000-01-01'&&s<='2099-12-31';},'Fecha inválida');
+const nullable=(max:number)=>z.string().trim().max(max).transform(v=>v||null).nullable();
+const body=z.object({concepto:z.string().trim().min(1).max(160),categoria:z.enum(categories),monto:z.string().regex(/^\d{1,10}(\.\d{1,2})?$/).refine(v=>Number(v)>0),fecha:date,beneficiario:nullable(160),referencia:nullable(160),observacion:nullable(1000)}).strict();
+const payment=z.object({metodo_pago:z.enum(['EFECTIVO','TRANSFERENCIA','TARJETA','OTRO']),fecha_pago:date}).strict();
+const today=()=>new Date(Date.now()-5*3600000).toISOString().slice(0,10);
+const utc=(s:string)=>s+' 05:00:00';
+const scope=(x:{empresaId:string;sucursalId:string})=>[x.empresaId,x.sucursalId];
+const columns="CAST(id AS CHAR) id,concepto,categoria,monto,DATE_FORMAT(DATE_SUB(fecha,INTERVAL 5 HOUR),'%Y-%m-%d') fecha,estado,beneficiario,referencia,observacion,metodo_pago,DATE_FORMAT(DATE_SUB(fecha_pago,INTERVAL 5 HOUR),'%Y-%m-%d') fecha_pago,motivo_anulacion";
+const where='empresa_id=? AND sucursal_id=?';
+gastos.use(requirePermission('gastos.leer'));
+gastos.get('/',async(req,res)=>{const x=req.ctx!,now=today();const f=z.object({desde:date.default(now.slice(0,7)+'-01'),hasta:date.default(now),estado:z.enum(['TODOS','PENDIENTE','PAGADO','ANULADO']).default('TODOS'),categoria:z.enum(['TODAS',...categories]).default('TODAS'),pagina:z.coerce.number().int().min(1).max(100000).default(1)}).strict().parse(req.query);if(f.desde>f.hasta||Date.parse(f.hasta)-Date.parse(f.desde)>366*86400000)throw new HttpError(400,'Rango máximo de 367 días');
+ let filter=where+' AND fecha>=? AND fecha<DATE_ADD(?,INTERVAL 1 DAY)';const args:(string|number)[]=[...scope(x),utc(f.desde),utc(f.hasta)];if(f.categoria!=='TODAS'){filter+=' AND categoria=?';args.push(f.categoria);}
+ if(!x.permisos.has('empresa.editar')){filter+=' AND miembro_id=?';args.push(x.miembroId);}
+ const summary=await rows(`SELECT estado,COUNT(*) cantidad,COALESCE(SUM(monto),0) total FROM gastos WHERE ${filter} GROUP BY estado`,args);
+ if(f.estado!=='TODOS'){filter+=' AND estado=?';args.push(f.estado);}
+ const count=await rows(`SELECT COUNT(*) total FROM gastos WHERE ${filter}`,args);
+ const data=await rows(`SELECT ${columns},CAST(miembro_id AS CHAR) registrado_por_id,DATE_FORMAT(DATE_SUB(creado_en,INTERVAL 5 HOUR),'%Y-%m-%d %H:%i:%s') registrado_en,(SELECT u.nombre FROM miembros m JOIN usuarios u ON u.id=m.usuario_id WHERE m.empresa_id=gastos.empresa_id AND m.id=gastos.miembro_id) registrado_por FROM gastos WHERE ${filter} ORDER BY fecha DESC,id DESC LIMIT 30 OFFSET ?`,[...args,(f.pagina-1)*30]);res.set('Cache-Control','no-store');res.json({ok:true,data,summary,total:Number(count[0]?.total||0),pagina:f.pagina});});
+gastos.post('/',(req,_res,next)=>{if(!req.ctx!.permisos.has('gastos.crear')&&!req.ctx!.permisos.has('empresa.editar'))throw new HttpError(403,'Sin permiso para registrar gastos');next();},async(req,res)=>{const x=req.ctx!,d=body.parse(req.body);const rid=await transaction(async c=>{const rid=await insert(c,`INSERT INTO gastos(empresa_id,sucursal_id,miembro_id,concepto,categoria,monto,fecha,beneficiario,referencia,observacion,estado) VALUES(?,?,?,?,?,?,?,?,?,?,'PENDIENTE')`,[...scope(x),x.miembroId,d.concepto,d.categoria,d.monto,utc(d.fecha),d.beneficiario,d.referencia,d.observacion]);await audit(c,x,'CREAR','gastos',rid,null,{...d,estado:'PENDIENTE'});return rid;});res.status(201).json({ok:true,id:rid});});
+gastos.use(requirePermission('empresa.editar'));
+async function locked(c:import('mysql2/promise').PoolConnection,x:{empresaId:string;sucursalId:string},rid:string){const [r]=await c.execute<RowDataPacket[]>(`SELECT ${columns} FROM gastos WHERE ${where} AND id=? FOR UPDATE`,[...scope(x),rid]);if(!r.length)throw new HttpError(404,'Gasto no encontrado');return r[0]!;}
+gastos.put('/:id',async(req,res)=>{const x=req.ctx!,rid=id.parse(req.params.id),d=body.parse(req.body);await transaction(async c=>{const before=await locked(c,x,rid);if(before.estado!=='PENDIENTE')throw new HttpError(409,'Solo se editan gastos pendientes');await c.execute(`UPDATE gastos SET concepto=?,categoria=?,monto=?,fecha=?,beneficiario=?,referencia=?,observacion=? WHERE ${where} AND id=?`,[d.concepto,d.categoria,d.monto,utc(d.fecha),d.beneficiario,d.referencia,d.observacion,...scope(x),rid]);await audit(c,x,'EDITAR','gastos',rid,before,{...d,estado:'PENDIENTE'});});res.json({ok:true,id:rid});});
+gastos.post('/:id/pagar',async(req,res)=>{const x=req.ctx!,rid=id.parse(req.params.id),d=payment.parse(req.body);if(d.fecha_pago>today())throw new HttpError(400,'La fecha de pago no puede ser futura');await transaction(async c=>{const before=await locked(c,x,rid);if(before.estado==='PAGADO'&&before.metodo_pago===d.metodo_pago&&before.fecha_pago===d.fecha_pago)return;if(before.estado!=='PENDIENTE')throw new HttpError(409,'El gasto no está pendiente');await c.execute(`UPDATE gastos SET estado='PAGADO',metodo_pago=?,fecha_pago=? WHERE ${where} AND id=?`,[d.metodo_pago,utc(d.fecha_pago),...scope(x),rid]);await audit(c,x,'PAGAR','gastos',rid,before,{...before,...d,estado:'PAGADO'});});res.json({ok:true,id:rid});});
+gastos.post('/:id/anular',async(req,res)=>{const x=req.ctx!,rid=id.parse(req.params.id),d=z.object({motivo:z.string().trim().min(5).max(300)}).strict().parse(req.body);await transaction(async c=>{const before=await locked(c,x,rid);if(before.estado==='ANULADO')return;if(before.estado!=='PENDIENTE')throw new HttpError(409,'Un gasto pagado no puede anularse sin una reversión financiera');await c.execute(`UPDATE gastos SET estado='ANULADO',motivo_anulacion=? WHERE ${where} AND id=?`,[d.motivo,...scope(x),rid]);await audit(c,x,'ANULAR','gastos',rid,before,{...before,estado:'ANULADO',motivo_anulacion:d.motivo});});res.json({ok:true,id:rid});});

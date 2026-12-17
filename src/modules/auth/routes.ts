@@ -1,3 +1,4 @@
+import {crearSucursalConBodega} from '../administracion/sucursal-alta';
 import { randomInt, randomUUID } from 'node:crypto';
 import { Router } from 'express';
 import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
@@ -12,7 +13,9 @@ import { env } from '../../config/env';
 
 import { passwordReset } from './password-reset';
 
+import {repartidorMultiempresa} from '../administracion/repartidor-multiempresa';
 export const auth = Router();
+auth.use('/repartidor',repartidorMultiempresa);
 auth.use('/password', passwordReset);
 const dummy = bcrypt.hashSync('no-valid-user', 12);
 
@@ -218,7 +221,7 @@ auth.post('/register/verify', rateLimit({ windowMs: 15 * 60 * 1000, limit: 15 })
 
     const empresaSlug = await uniqueSlug(c, slugify(payload.empresaNombre));
     const empresaId = await insert(c, 'INSERT INTO empresas(nombre,ruc,slug) VALUES(?,?,?)', [payload.empresaNombre, payload.ruc || null, empresaSlug]);
-    const sucursalId = await insert(c, 'INSERT INTO sucursales(empresa_id,nombre,direccion) VALUES(?,?,?)', [empresaId, payload.sucursalNombre, payload.direccion || null]);
+    const {sucursalId,bodegaId} = await crearSucursalConBodega(c, empresaId, payload.sucursalNombre, payload.direccion || null);
     const usuarioId = await insert(c, 'INSERT INTO usuarios(nombre,email,password_hash) VALUES(?,?,?)', [payload.adminNombre, payload.email, payload.passwordHash]);
     const miembroId = await insert(c, 'INSERT INTO miembros(empresa_id,usuario_id) VALUES(?,?)', [empresaId, usuarioId]);
     const rolId = await insert(c, 'INSERT INTO roles(empresa_id,nombre,descripcion) VALUES(?,?,?)', [empresaId, 'Administrador', `Rol inicial de ${payload.empresaTipo || 'Restaurante'}`]);
@@ -226,7 +229,7 @@ auth.post('/register/verify', rateLimit({ windowMs: 15 * 60 * 1000, limit: 15 })
     await c.execute('INSERT INTO miembros_roles(empresa_id,miembro_id,rol_id,sucursal_id) VALUES(?,?,?,?)', [empresaId, miembroId, rolId, sucursalId]);
     await c.execute('INSERT INTO configuraciones(empresa_id,sucursal_id,clave,valor) VALUES(?,?,?,CAST(? AS JSON))', [empresaId, sucursalId, 'registro_inicial', JSON.stringify({ empresaTipo: payload.empresaTipo, telefono: payload.telefono, verificadoCorreo: true })]);
     await c.execute('INSERT INTO consentimientos_legales (empresa_id,usuario_id,tipo,version,ip,user_agent) VALUES (?,?,?,?,?,?),(?,?,?,?,?,?)', [empresaId, usuarioId, 'terminos', '1.0', payload.ip, payload.userAgent, empresaId, usuarioId, 'privacidad', '1.0', payload.ip, payload.userAgent]);
-    await c.execute('INSERT INTO auditoria (empresa_id,sucursal_id,miembro_id,accion,entidad,entidad_id,nuevo,motivo) VALUES (?,?,?,?,?,?,?,?)', [empresaId, sucursalId, miembroId, 'registro.publico', 'empresas', empresaId, JSON.stringify({ empresa: payload.empresaNombre, email: payload.email, empresaTipo: payload.empresaTipo }), 'Registro inicial desde la web pública']);
+    await c.execute('INSERT INTO auditoria (empresa_id,sucursal_id,miembro_id,accion,entidad,entidad_id,nuevo,motivo) VALUES (?,?,?,?,?,?,?,?)', [empresaId, sucursalId, miembroId, 'registro.publico', 'empresas', empresaId, JSON.stringify({ empresa: payload.empresaNombre, email: payload.email, empresaTipo: payload.empresaTipo, bodegaId }), 'Registro inicial desde la web pública']);
     await c.execute('UPDATE registro_verificaciones SET verified_at=UTC_TIMESTAMP(6) WHERE ticket=?', [b.ticket]);
     return { empresaId, sucursalId, usuarioId, nombre: payload.adminNombre, email: payload.email };
   });

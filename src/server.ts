@@ -3,10 +3,13 @@ import { app } from './app';
 import { env } from './config/env';
 import { pool } from './database/pool';
 import { sockets } from './sockets';
+import {startMarketplaceWorker} from './modules/administracion/marketplace-worker';
+let stopMarketplace:()=>void=()=>{};
 const server = createServer(app);
 const io = sockets(server);
 async function start() {
     await pool.query('SELECT 1');
+    stopMarketplace=startMarketplaceWorker();
     server.listen(env.PORT, env.HOST, () => console.log(`Restaurante NRF C01: http://${env.HOST}:${env.PORT}`));
 }
 start().catch((e) => {
@@ -16,6 +19,7 @@ let closing = false;
 function stop() {
     if (closing) return;
     closing = true;
+    stopMarketplace();
     io.close(() => {
         void pool.end().finally(() => process.exit(0));
     });

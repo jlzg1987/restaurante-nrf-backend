@@ -5,6 +5,7 @@ import {resolve,join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {env} from '../../config/env';
 import {HttpError} from '../../shared/errors';
+import {requirePermission} from '../../middlewares/auth';
 
 const root=resolve(process.env.PLATOS_UPLOAD_DIR || (env.NODE_ENV==='production'?'/var/lib/restaurante-nrf/uploads':join(process.cwd(),'uploads')));
 const maxBytes=5*1024*1024;
@@ -33,17 +34,23 @@ function imageFormat(b:Buffer):'png'|'jpg'|null{
  }return null;
 }
 export const platoImagenUpload=Router();
+export const marketplaceImagenUpload=Router();
+function receiveImage(req:import('express').Request,res:import('express').Response,next:import('express').NextFunction){
+ upload(req,res,err=>{if(err)return next(new HttpError(err.code==='LIMIT_FILE_SIZE'?413:400,err.code==='LIMIT_FILE_SIZE'?'La fotografía supera 5 MB':'Envíe una sola fotografía JPG o PNG'));next();});
+}
 platoImagenUpload.post('/',(req,res,next)=>{
  if(!req.ctx?.permisos.has('platos.crear')&&!req.ctx?.permisos.has('platos.editar'))return next(new HttpError(403,'Permiso insuficiente para subir fotografías'));
- upload(req,res,err=>{if(err)return next(new HttpError(err.code==='LIMIT_FILE_SIZE'?413:400,err.code==='LIMIT_FILE_SIZE'?'La fotografía supera 5 MB':'Envíe una sola fotografía JPG o PNG'));next();});
-},async(req,res)=>{
+ next();
+},receiveImage,saveImage);
+marketplaceImagenUpload.post('/',requirePermission('empresa.editar'),requirePermission('agenda.configurar'),receiveImage,saveImage);
+async function saveImage(req:import('express').Request,res:import('express').Response){
  const file=req.file;if(!file)throw new HttpError(400,'Seleccione una fotografía');
  const ext=imageFormat(file.buffer);if(!ext||!(/\.(jpe?g|png)$/i.test(file.originalname))||(ext==='png'?!/\.png$/i.test(file.originalname):!/\.jpe?g$/i.test(file.originalname)))throw new HttpError(400,'Fotografía JPG o PNG inválida o dimensiones excesivas');
  const empresa=req.ctx!.empresaId;const directory=join(root,`empresa-${empresa}`,'platos');
  await mkdir(directory,{recursive:true,mode:0o750});const name=`${randomUUID()}.${ext}`;
  await writeFile(join(directory,name),file.buffer,{flag:'wx',mode:0o640});
  res.status(201).json({ok:true,data:{imagen_url:`/uploads/empresa-${empresa}/platos/${name}`}});
-});
+}
 export const platoImagenPublic=Router();
 platoImagenPublic.get('/:empresa/platos/:archivo',(req,res,next)=>{
  const {empresa,archivo}=req.params;
