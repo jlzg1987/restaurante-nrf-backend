@@ -1,12 +1,15 @@
 import type { Request, Response, NextFunction } from 'express';
 import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { rows } from '../../database/pool';
+import { catalogo } from './planes';
 import { HttpError } from '../../shared/errors';
-const sql=`SELECT CASE WHEN estado='CANCELADA' THEN 'CANCELADA' WHEN inicio>UTC_TIMESTAMP(6) THEN 'PENDIENTE' WHEN vencimiento<=UTC_TIMESTAMP(6) THEN 'VENCIDA' ELSE estado END estado,plan_snapshot,vencimiento FROM saas_suscripciones WHERE empresa_id=?`;
+const sql=`SELECT e.activo,e.es_demo,CASE WHEN s.estado='CANCELADA' THEN 'CANCELADA' WHEN s.inicio>UTC_TIMESTAMP(6) THEN 'PENDIENTE' WHEN s.vencimiento<=UTC_TIMESTAMP(6) THEN 'VENCIDA' ELSE s.estado END estado,s.plan_snapshot,s.vencimiento FROM empresas e LEFT JOIN saas_suscripciones s ON s.empresa_id=e.id WHERE e.id=?`;
 export async function licencia(empresa:string,c?:PoolConnection){
  const data=c?(await c.execute<RowDataPacket[]>(sql,[empresa]))[0]:await rows(sql,[empresa]);
- const r=data[0];const snapshot=r?(typeof r.plan_snapshot==='string'?JSON.parse(r.plan_snapshot):r.plan_snapshot):null;
- return {estado:String(r?.estado??'SIN_SUSCRIPCION'),vigente:!!r&&['ACTIVA','PRUEBA'].includes(r.estado),vencimiento:r?.vencimiento??null,modulos:Array.isArray(snapshot?.modulos)?snapshot.modulos as string[]:[],max_mesas:snapshot?.max_mesas??null,max_usuarios:snapshot?.max_usuarios??null,max_sucursales:snapshot?.max_sucursales??null};
+ const r=data[0];
+ if(Number(r?.es_demo))return {estado:'DEMO',vigente:!!Number(r?.activo),es_demo:true,vencimiento:null,modulos:catalogo.map(m=>String(m.codigo)),max_mesas:null,max_usuarios:null,max_sucursales:null};
+ const snapshot=r?(typeof r.plan_snapshot==='string'?JSON.parse(r.plan_snapshot):r.plan_snapshot):null;
+ return {estado:String(r?.estado??'SIN_SUSCRIPCION'),vigente:!!Number(r?.activo)&&['ACTIVA','PRUEBA'].includes(r?.estado),es_demo:false,vencimiento:r?.vencimiento??null,modulos:Array.isArray(snapshot?.modulos)?snapshot.modulos as string[]:[],max_mesas:snapshot?.max_mesas??null,max_usuarios:snapshot?.max_usuarios??null,max_sucursales:snapshot?.max_sucursales??null};
 }
 export async function exigirLicencia(empresa:string,modulo?:string,c?:PoolConnection){const l=await licencia(empresa,c);if(!l.vigente)throw new HttpError(403,'Suscripción sin vigencia. Contacte a administración.');if(modulo&&!l.modulos.includes(modulo))throw new HttpError(403,'Módulo no incluido en su suscripción: '+modulo);return l;}
 export async function limiteLicencia(c:PoolConnection,empresa:string,recurso:'mesas'|'usuarios'|'sucursales'){

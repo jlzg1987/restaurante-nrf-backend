@@ -21,6 +21,8 @@ export async function fulfill(pid:string){
   if(!p||p.estado!=='PAGADO_PENDIENTE_PROCESO'||!p.fiscal_datos||p.pedido_operativo_id)return;
   if(!p.provider_id||Number(p.monto_confirmado_centavos)!==Number(p.monto_centavos))return fail('Pago no conciliado');
   const x=actor(p);
+  const [company]=await q(c,'SELECT activo FROM empresas WHERE id=? FOR UPDATE',[x.empresaId]);
+  if(!Number(company?.activo))return; // Resume paid pending orders after activation.
   // Serialize CRM lookup and order creation by branch, no cross-tenant identity merge.
   const [branch]=await q(c,'SELECT id FROM sucursales WHERE empresa_id=? AND id=? FOR UPDATE',scope(x));if(!branch)return fail('Sucursal no encontrada');
   const f=parsed(p.fiscal_datos);const items=parsed(p.items) as {plato_id:string;estacion_id:string|null;nombre:string;cantidad:number;precio_centavos:number}[];

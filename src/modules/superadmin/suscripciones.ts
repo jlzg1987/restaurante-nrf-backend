@@ -31,21 +31,22 @@ suscripcionesSaas.get('/',async(req,res)=>{
  const term='%'+q.q.replace(/[!%_]/g,v=>'!'+v)+'%';
  const filter=q.estado==='TODAS'?'':q.estado==='POR_VENCER'?` AND s.estado<>'CANCELADA' AND s.vencimiento>UTC_TIMESTAMP(6) AND s.vencimiento<=UTC_TIMESTAMP(6)+INTERVAL 7 DAY`:` AND (${estado})=?`;
  const params=[term,term,...(q.estado==='TODAS'||q.estado==='POR_VENCER'?[]:[q.estado])];
- const where=` WHERE (e.nombre LIKE ? ESCAPE '!' OR p.nombre LIKE ? ESCAPE '!')${filter}`;
+ const where=` WHERE e.es_demo=0 AND (e.nombre LIKE ? ESCAPE '!' OR p.nombre LIKE ? ESCAPE '!')${filter}`;
  const [count]=await rows('SELECT COUNT(*) total FROM saas_suscripciones s JOIN empresas e ON e.id=s.empresa_id JOIN saas_planes p ON p.id=s.plan_id'+where,params);
  const data=await rows(select+where+' ORDER BY s.vencimiento,s.id LIMIT 20 OFFSET ?',[...params,(q.pagina-1)*20]);
- const [summary]=await rows(`SELECT COUNT(*) total,COALESCE(SUM((${estado})='ACTIVA'),0) activas,COALESCE(SUM((${estado})='PRUEBA'),0) pruebas,COALESCE(SUM((${estado})='VENCIDA'),0) vencidas,COALESCE(SUM(s.estado<>'CANCELADA' AND s.vencimiento>UTC_TIMESTAMP(6) AND s.vencimiento<=UTC_TIMESTAMP(6)+INTERVAL 7 DAY),0) por_vencer FROM saas_suscripciones s`);
+ const [summary]=await rows(`SELECT COUNT(*) total,COALESCE(SUM((${estado})='ACTIVA'),0) activas,COALESCE(SUM((${estado})='PRUEBA'),0) pruebas,COALESCE(SUM((${estado})='VENCIDA'),0) vencidas,COALESCE(SUM(s.estado<>'CANCELADA' AND s.vencimiento>UTC_TIMESTAMP(6) AND s.vencimiento<=UTC_TIMESTAMP(6)+INTERVAL 7 DAY),0) por_vencer FROM saas_suscripciones s JOIN empresas e ON e.id=s.empresa_id WHERE e.es_demo=0`);
  res.json({ok:true,data,total:Number(count?.total??0),summary});
 });
 suscripcionesSaas.get('/opciones',async(req,res)=>{
  const q=z.object({q:z.string().trim().max(160).default('')}).parse(req.query);const term='%'+q.q.replace(/[!%_]/g,v=>'!'+v)+'%';
- const empresas=await rows(`SELECT CAST(e.id AS CHAR) id,e.nombre FROM empresas e WHERE e.activo=1 AND NOT EXISTS(SELECT 1 FROM saas_suscripciones s WHERE s.empresa_id=e.id) AND e.nombre LIKE ? ESCAPE '!' ORDER BY e.nombre LIMIT 100`,[term]);
+ const empresas=await rows(`SELECT CAST(e.id AS CHAR) id,e.nombre FROM empresas e WHERE e.activo=1 AND e.es_demo=0 AND NOT EXISTS(SELECT 1 FROM saas_suscripciones s WHERE s.empresa_id=e.id) AND e.nombre LIKE ? ESCAPE '!' ORDER BY e.nombre LIMIT 100`,[term]);
  const planes=await rows('SELECT CAST(id AS CHAR) id,nombre,precio_mensual,precio_anual,dias_prueba FROM saas_planes WHERE activo=1 ORDER BY nombre');res.json({ok:true,empresas,planes});
 });
 suscripcionesSaas.post('/',async(req,res)=>{
  const b=z.object({empresa_id:id,plan_id:id,periodicidad:periodo,prueba:z.boolean(),motivo}).strict().parse(req.body);
  const data=await transaction(async c=>{
-  const [e]=await c.execute<RowDataPacket[]>('SELECT activo FROM empresas WHERE id=? FOR UPDATE',[b.empresa_id]);if(!e[0]||!Number(e[0].activo))throw new HttpError(409,'Empresa no disponible');
+  const [e]=await c.execute<RowDataPacket[]>('SELECT activo,es_demo FROM empresas WHERE id=? FOR UPDATE',[b.empresa_id]);if(!e[0]||!Number(e[0].activo))throw new HttpError(409,'Empresa no disponible');
+  if(Number(e[0].es_demo))throw new HttpError(409,'Las empresas demo no requieren suscripción.');
   const [existing]=await c.execute<RowDataPacket[]>('SELECT id FROM saas_suscripciones WHERE empresa_id=?',[b.empresa_id]);if(existing.length)throw new HttpError(409,'La empresa ya tiene una suscripción');
   const p=await plan(c,b.plan_id,b.periodicidad);if(b.prueba&&!p.dias)throw new HttpError(409,'Este plan no ofrece prueba');
   const interval=b.prueba?'DAY':b.periodicidad==='MENSUAL'?'MONTH':'YEAR';
@@ -64,6 +65,10 @@ suscripcionesSaas.patch('/:id',async(req,res)=>{
  z.object({accion:z.literal('cancelar'),revision,motivo}).strict()
  ]).parse(req.body);
  const data=await transaction(async c=>{
+  const [target]=await c.execute<RowDataPacket[]>('SELECT CAST(empresa_id AS CHAR) empresa_id FROM saas_suscripciones WHERE id=?',[sid]);
+  if(!target[0])throw new HttpError(404,'Suscripción no encontrada');
+  const [company]=await c.execute<RowDataPacket[]>('SELECT es_demo FROM empresas WHERE id=? FOR UPDATE',[String(target[0].empresa_id)]);
+  if(!company[0]||Number(company[0].es_demo))throw new HttpError(409,'Las empresas demo no requieren renovación ni cambios de suscripción.');
   const [locked]=await c.execute<RowDataPacket[]>('SELECT id,revision FROM saas_suscripciones WHERE id=? FOR UPDATE',[sid]);if(!locked[0])throw new HttpError(404,'Suscripción no encontrada');if(Number(locked[0].revision)!==b.revision)throw new HttpError(409,'La suscripción cambió; actualiza antes de continuar');
   const old=await one(c,sid);
   if(b.accion==='cancelar'){

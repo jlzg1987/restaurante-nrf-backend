@@ -34,7 +34,7 @@ async function audit(c: PoolConnection, actor: string, action: string, empresa: 
   await c.execute('INSERT INTO saas_auditoria(administrador_id,empresa_id,accion,detalle) VALUES(?,?,?,?)', [actor, empresa, action, JSON.stringify(detail)]);
 }
 function slugBase(s: string) { return s.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'').slice(0,75) || 'restaurante'; }
-const companySelect = `SELECT CAST(e.id AS CHAR) id,e.nombre,e.ruc,e.slug,e.activo,
+const companySelect = `SELECT CAST(e.id AS CHAR) id,e.nombre,e.ruc,e.slug,e.activo,e.es_demo,
  (SELECT COUNT(*) FROM sucursales s WHERE s.empresa_id=e.id) sucursales,
  (SELECT COUNT(*) FROM miembros m WHERE m.empresa_id=e.id AND m.activo=1) miembros
  FROM empresas e`;
@@ -76,9 +76,9 @@ superadmin.get('/resumen',async(_req,res)=>{
 });
 superadmin.get('/empresas/:id/licencia',async(req,res)=>{res.json({ok:true,data:await licenciaDetalle(identifier.parse(req.params.id))});});
 superadmin.get('/empresas',async(req,res)=>{
-  const b=z.object({q:z.string().trim().max(160).default(''),estado:z.enum(['todas','activas','inactivas']).default('todas'),pagina:z.coerce.number().int().min(1).max(100000).default(1)}).parse(req.query);
+  const b=z.object({q:z.string().trim().max(160).default(''),estado:z.enum(['todas','activas','inactivas','demo']).default('todas'),pagina:z.coerce.number().int().min(1).max(100000).default(1)}).parse(req.query);
   const term='%'+b.q.replace(/[!%_]/g,s=>'!'+s)+'%';
-  const where=` WHERE (e.nombre LIKE ? ESCAPE '!' OR e.ruc LIKE ? ESCAPE '!' OR e.slug LIKE ? ESCAPE '!')${b.estado==='activas'?' AND e.activo=1':b.estado==='inactivas'?' AND e.activo=0':''}`;
+  const where=` WHERE (e.nombre LIKE ? ESCAPE '!' OR e.ruc LIKE ? ESCAPE '!' OR e.slug LIKE ? ESCAPE '!')${b.estado==='activas'?' AND e.activo=1':b.estado==='inactivas'?' AND e.activo=0':b.estado==='demo'?' AND e.es_demo=1':''}`;
   const params=[term,term,term];
   const [count]=await rows('SELECT COUNT(*) total FROM empresas e'+where,params);
   const data=await rows(companySelect+where+' ORDER BY e.id DESC LIMIT 20 OFFSET ?',[...params,(b.pagina-1)*20]);
@@ -116,14 +116,28 @@ superadmin.patch('/empresas/:id',async(req,res)=>{
     await audit(c,res.locals.actor,'empresa.editar',id,{anterior:found[0],nuevo:b});
   });res.json({ok:true});
 });
+// Demo is an entitlement override, not a subscription or a change of status.
+superadmin.patch('/empresas/:id/demo',async(req,res)=>{
+  const id=identifier.parse(req.params.id);const b=z.object({es_demo:z.boolean(),motivo:z.string().trim().min(5).max(500)}).strict().parse(req.body);
+  await transaction(async c=>{
+    const [found]=await c.execute<RowDataPacket[]>('SELECT es_demo FROM empresas WHERE id=? FOR UPDATE',[id]);
+    if(!found[0])throw new HttpError(404,'Empresa no encontrada');
+    if(Boolean(Number(found[0].es_demo))===b.es_demo)return;
+    if(b.es_demo){
+      const [p]=await c.execute<RowDataPacket[]>(`SELECT client_tx FROM saas_payphone_pagos WHERE empresa_id=? AND ((estado='PENDIENTE' AND (vence>UTC_TIMESTAMP(6) OR callback_id IS NOT NULL)) OR estado IN ('CONFIRMADO','REVISION')) LIMIT 1 FOR UPDATE`,[id]);
+      if(p.length)throw new HttpError(409,'Concilie los pagos SaaS pendientes antes de activar el modo demo.');
+    }
+    await c.execute('UPDATE empresas SET es_demo=? WHERE id=?',[b.es_demo?1:0,id]);
+    await audit(c,res.locals.actor,b.es_demo?'empresa.demo.activar':'empresa.demo.desactivar',id,{motivo:b.motivo,anterior:Number(found[0].es_demo),nuevo:b.es_demo});
+  });res.json({ok:true});
+});
 superadmin.patch('/empresas/:id/estado',async(req,res)=>{
   const id=identifier.parse(req.params.id);const b=z.object({activo:z.boolean(),motivo:z.string().trim().min(5).max(500)}).parse(req.body);
   await transaction(async c=>{
-    const [found]=await c.execute<RowDataPacket[]>('SELECT activo FROM empresas WHERE id=? FOR UPDATE',[id]);if(!found[0])throw new HttpError(404,'Empresa no encontrada');
+    const [found]=await c.execute<RowDataPacket[]>('SELECT activo,es_demo FROM empresas WHERE id=? FOR UPDATE',[id]);if(!found[0])throw new HttpError(404,'Empresa no encontrada');
     if(Boolean(Number(found[0].activo))===b.activo)return;
-    // D01.01 only allows deactivation of companies without operational history.
-    // Full service draining and commercial enforcement belong to the licensing stage.
-    if(!b.activo){
+    // Keep the commercial guard; demo suspension freezes access without deleting history.
+    if(!b.activo&&!Number(found[0].es_demo)){
       const [activity]=await c.execute<RowDataPacket[]>(`SELECT (EXISTS(SELECT 1 FROM pedidos WHERE empresa_id=?) OR EXISTS(SELECT 1 FROM sesiones_consumo WHERE empresa_id=?) OR EXISTS(SELECT 1 FROM reservas WHERE empresa_id=?) OR EXISTS(SELECT 1 FROM turnos_caja WHERE empresa_id=?) OR EXISTS(SELECT 1 FROM pedidos_web_marketplace WHERE empresa_id=?) OR EXISTS(SELECT 1 FROM reservas_payphone WHERE empresa_id=?)) ocupada`,[id,id,id,id,id,id]);
       if(Number(activity[0]?.ocupada))throw new HttpError(409,'Empresa con historial operativo. La suspensión de empresas en operación requiere el control de licencias y cierre seguro de operaciones.');
     }

@@ -28,6 +28,8 @@ saasPayphoneAdmin.get('/pagos',async(req,res)=>{const page=z.coerce.number().int
 export const saasPayphoneTenant=Router();saasPayphoneTenant.use(noCache,authenticate,tenant,requirePermission('empresa.editar'));
 saasPayphoneTenant.get('/opciones',async(req,res)=>{
  const e=req.ctx!.empresaId;
+ const [company]=await rows('SELECT es_demo FROM empresas WHERE id=?',[e]);
+ if(Number(company?.es_demo)){res.json({ok:true,data:{es_demo:true,activo:false,planes:[],renovacion:false,anual_anticipado:false,oferta_anual_actual:null,plan_actual:null,periodicidad_actual:null}});return;}
  const [cfg]=await rows('SELECT activo,iva FROM saas_payphone_config WHERE id=1');
  const [s]=await rows("SELECT CAST(id AS CHAR) id,CAST(plan_id AS CHAR) plan_id,periodicidad,precio,moneda,plan_snapshot,CASE WHEN estado='CANCELADA' THEN estado WHEN vencimiento<=UTC_TIMESTAMP(6) THEN 'VENCIDA' ELSE estado END estado FROM saas_suscripciones WHERE empresa_id=?",[e]);
  const planes:Record<string,unknown>[]=await rows("SELECT CAST(id AS CHAR) id,nombre,descripcion,precio_mensual,precio_anual,max_sucursales,max_usuarios,max_mesas,(SELECT GROUP_CONCAT(modulo ORDER BY modulo SEPARATOR ',') FROM saas_plan_modulos WHERE plan_id=saas_planes.id) modulos_csv FROM saas_planes WHERE activo=1 AND visible=1 AND moneda='USD' ORDER BY CASE codigo WHEN 'BASICO' THEN 1 WHEN 'PROFESIONAL' THEN 2 WHEN 'PREMIUM' THEN 3 ELSE 4 END,nombre");
@@ -56,7 +58,8 @@ saasPayphoneTenant.get('/pagos',async(req,res)=>{res.json({ok:true,data:await ro
 saasPayphoneTenant.post('/iniciar',async(req,res)=>{
  const b=z.object({plan_id:id,periodicidad:period,acepta:z.literal(true),total_centavos:z.number().int().positive().max(100000000)}).strict().parse(req.body),x=req.ctx!;
  const data=await transaction(async c=>{
-  const [e]=await q(c,'SELECT activo FROM empresas WHERE id=? FOR UPDATE',[x.empresaId]);if(!Number(e?.activo))fail(403,'Empresa no disponible');
+  const [e]=await q(c,'SELECT activo,es_demo FROM empresas WHERE id=? FOR UPDATE',[x.empresaId]);if(!Number(e?.activo))fail(403,'Empresa no disponible');
+  if(Number(e?.es_demo))fail(409,'Las empresas demo no requieren pago de suscripción.');
   const [cfg]=await q(c,'SELECT * FROM saas_payphone_config WHERE id=1');if(!Number(cfg?.activo))return fail(409,'PayPhone SaaS no habilitado');
   const pending=await q(c,"SELECT client_tx FROM saas_payphone_pagos WHERE empresa_id=? AND ((estado='PENDIENTE' AND (vence>UTC_TIMESTAMP(6) OR callback_id IS NOT NULL)) OR estado IN ('CONFIRMADO','REVISION')) LIMIT 1",[x.empresaId]);if(pending.length)fail(409,'Existe un pago pendiente o en revisión. Consulte su historial antes de pagar nuevamente.');
   const [s]=await q(c,"SELECT *,CASE WHEN estado='CANCELADA' THEN estado WHEN vencimiento<=UTC_TIMESTAMP(6) THEN 'VENCIDA' ELSE estado END efectivo FROM saas_suscripciones WHERE empresa_id=? FOR UPDATE",[x.empresaId]);
@@ -80,10 +83,10 @@ saasPayphoneTenant.post('/iniciar',async(req,res)=>{
 export const saasPayphonePublic=Router();saasPayphonePublic.use(noCache,rateLimit({windowMs:60000,limit:60,standardHeaders:true,legacyHeaders:false}));
 async function apply(tx:string){return transaction(async c=>{
  const [initial]=await q(c,'SELECT CAST(empresa_id AS CHAR) empresa_id FROM saas_payphone_pagos WHERE client_tx=?',[tx]);if(!initial)return fail(404,'Pago no encontrado');
- const [e]=await q(c,'SELECT activo FROM empresas WHERE id=? FOR UPDATE',[initial.empresa_id]);
+ const [e]=await q(c,'SELECT activo,es_demo FROM empresas WHERE id=? FOR UPDATE',[initial.empresa_id]);
  const [p]=await q(c,'SELECT * FROM saas_payphone_pagos WHERE client_tx=? FOR UPDATE',[tx]);if(!p)return fail(404,'Pago no encontrado');if(p.estado!=='CONFIRMADO')return {estado:String(p.estado)};
  const [s]=await q(c,"SELECT *,CASE WHEN estado='CANCELADA' THEN estado WHEN vencimiento<=UTC_TIMESTAMP(6) THEN 'VENCIDA' ELSE estado END efectivo FROM saas_suscripciones WHERE empresa_id=? FOR UPDATE",[String(p.empresa_id)]);
- if(!Number(e?.activo)||(s?String(s.id):null)!==(p.suscripcion_id===null?null:String(p.suscripcion_id))||(s?Number(s.revision):null)!==(p.revision_esperada===null?null:Number(p.revision_esperada))){await c.execute("UPDATE saas_payphone_pagos SET estado='REVISION',detalle='La empresa o suscripción cambió después de iniciar el pago' WHERE client_tx=?",[tx]);return {estado:'REVISION'};}
+ if(!Number(e?.activo)||Number(e?.es_demo)||(s?String(s.id):null)!==(p.suscripcion_id===null?null:String(p.suscripcion_id))||(s?Number(s.revision):null)!==(p.revision_esperada===null?null:Number(p.revision_esperada))){await c.execute("UPDATE saas_payphone_pagos SET estado='REVISION',detalle='La empresa o suscripción cambió después de iniciar el pago' WHERE client_tx=?",[tx]);return {estado:'REVISION'};}
  const unit=p.periodicidad==='MENSUAL'?'MONTH':'YEAR',precio=(Number(p.monto_centavos)/100).toFixed(2),snapshot=json(p.plan_snapshot);
  const extend=s?.efectivo==='ACTIVA';const base=extend?'GREATEST(vencimiento,UTC_TIMESTAMP(6))':'UTC_TIMESTAMP(6)';let sid:string;
  if(s){sid=String(s.id);await c.execute(`UPDATE saas_suscripciones SET plan_id=?,periodicidad=?,estado='ACTIVA',vencimiento=DATE_ADD(${base},INTERVAL 1 ${unit}),inicio=${extend?'inicio':'UTC_TIMESTAMP(6)'},precio=?,moneda='USD',plan_snapshot=?,revision=revision+1 WHERE id=?`,[String(p.plan_id),p.periodicidad,precio,snapshot,sid]);}
