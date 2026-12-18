@@ -26,8 +26,16 @@ export const env = z.object({
     RESTAURANTE_NRF_SERVICE_KEY: z.string().optional(),
     RESEND_API_KEY: z.string().min(1).optional(),
     MAIL_FROM: z.string().trim().min(1).optional(),
+    PUSH_ENABLED: z.enum(['true','false']).default('false').transform(v=>v==='true'),
+    PUSH_VAPID_SUBJECT: z.string().optional(),
+    PUSH_VAPID_PUBLIC_KEY: z.string().optional(),
+    PUSH_VAPID_PRIVATE_KEY: z.string().optional(),
 }).parse(process.env);
 
 if (env.NODE_ENV !== 'production' && !['restaurante_nrf_dev', 'restaurante_nrf'].includes(env.DB_NAME)) {
     throw new Error('Base de datos no autorizada para desarrollo');
+}
+
+if (env.PUSH_ENABLED && (!env.PUSH_VAPID_SUBJECT || !env.PUSH_VAPID_PUBLIC_KEY || !env.PUSH_VAPID_PRIVATE_KEY)) {
+    throw new Error('Web Push habilitado sin configuración VAPID completa');
 }

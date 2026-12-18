@@ -1,3 +1,4 @@
+import {enqueuePush} from '../push/outbox';
 import {vigente,disponible} from './menu-vigencia';
 import {mark} from '../../sockets/events';
 import { Router } from 'express';
@@ -29,7 +30,7 @@ export async function notify(c: PoolConnection,x: Pick<Context,'empresaId'|'sucu
     SELECT DISTINCT m.empresa_id,?,m.id FROM miembros m JOIN usuarios u ON u.id=m.usuario_id AND u.activo=1
     JOIN miembros_roles mr ON mr.empresa_id=m.empresa_id AND mr.miembro_id=m.id
     JOIN roles_permisos rp ON rp.empresa_id=mr.empresa_id AND rp.rol_id=mr.rol_id JOIN permisos p ON p.id=rp.permiso_id
-    WHERE m.empresa_id=? AND mr.sucursal_id=? AND m.activo=1 AND p.codigo IN (${permissions.map(()=>'?').join(',')}) AND (? IS NULL OR m.id=?)`,[nid,...scope(x),...permissions,recipient??null,recipient??null]);mark(c,x);
+    WHERE m.empresa_id=? AND mr.sucursal_id=? AND m.activo=1 AND p.codigo IN (${permissions.map(()=>'?').join(',')}) AND (? IS NULL OR m.id=?)`,[nid,...scope(x),...permissions,recipient??null,recipient??null]);await enqueuePush(c,x.empresaId,nid);mark(c,x);
 }
 servicio.get('/mesas',requirePermission('servicio.leer'),async(req,res)=>{
   const x=req.ctx!;res.json({ok:true,data:await rows(`SELECT m.id,m.codigo,m.capacidad,m.estado,s.id sesion_id,s.comensales,s.estado estado_sesion,

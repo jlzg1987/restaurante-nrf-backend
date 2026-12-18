@@ -1,3 +1,4 @@
+import {startPushWorker} from './modules/push/worker';
 import { createServer } from 'node:http';
 import { app } from './app';
 import { env } from './config/env';
@@ -5,12 +6,14 @@ import { pool } from './database/pool';
 import { sockets } from './sockets';
 import {startMarketplaceWorker} from './modules/administracion/marketplace-worker';
 import {startDanteSupportWorker} from './modules/dante/support-worker';
+let stopPush:()=>Promise<void>=async()=>{};
 let stopDante:()=>void=()=>{};
 let stopMarketplace:()=>void=()=>{};
 const server = createServer(app);
 const io = sockets(server);
 async function start() {
     await pool.query('SELECT 1');
+    stopPush=await startPushWorker();
     stopMarketplace=startMarketplaceWorker();
     stopDante=startDanteSupportWorker();
     server.listen(env.PORT, env.HOST, () => console.log(`Restaurante NRF C01: http://${env.HOST}:${env.PORT}`));
@@ -25,7 +28,7 @@ function stop() {
     stopMarketplace();
     stopDante();
     io.close(() => {
-        void pool.end().finally(() => process.exit(0));
+        void stopPush().then(()=>pool.end()).finally(() => process.exit(0));
     });
 }
 process.on('SIGINT', stop);
