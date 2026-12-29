@@ -76,6 +76,15 @@ function digitsOnly(value: string) {
   return value.replace(/\D/g, '');
 }
 
+function readRegistrationPayload(value: unknown): Record<string, unknown> {
+  const raw = Buffer.isBuffer(value) ? value.toString('utf8') : value;
+  const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('Formato de registro inválido');
+  }
+  return data as Record<string, unknown>;
+}
+
 async function sendVerificationEmail(to: string, name: string, code: string) {
   if (!env.RESEND_API_KEY || !env.MAIL_FROM) throw new HttpError(500, 'El envío de correos aún no está configurado en el servidor.');
   const html = `
@@ -84,7 +93,7 @@ async function sendVerificationEmail(to: string, name: string, code: string) {
       <p style="margin:0 0 10px;color:#8b5c2d;font-size:12px;font-weight:700;letter-spacing:1.7px;">RESTAURANTE NRF</p>
       <h1 style="margin:0 0 12px;font-size:30px;line-height:1.1;">Verifica tu correo electrónico</h1>
       <p style="margin:0 0 20px;font-size:15px;line-height:1.6;color:#4f5f56;">Hola ${escapeHtml(name)}. Usa este código para completar tu registro en Restaurante NRF.</p>
-      <div style="margin:24px 0;padding:20px;border-radius:16px;background:linear-gradient(135deg,#143829,#1f4d3a);color:#ffffff;text-align:center;letter-spacing:10px;font-size:36px;font-weight:800;">${code}</div>
+      <div style="margin:24px 0;padding:20px;border-radius:16px;background-color:#eff6f1;border:1px solid #aec9b9;color:#143829;text-align:center;white-space:nowrap;letter-spacing:4px;font-size:28px;font-weight:800;">${code}</div>
       <p style="margin:0 0 8px;font-size:14px;line-height:1.6;color:#4f5f56;">Este código vence en 10 minutos. Revisa tu bandeja de entrada normal y también la carpeta de spam o correo no deseado.</p>
       <p style="margin:0;font-size:13px;color:#708078;">Si no solicitaste este registro, puedes ignorar este mensaje.</p>
     </div>
@@ -100,6 +109,7 @@ async function sendVerificationEmail(to: string, name: string, code: string) {
       from: env.MAIL_FROM,
       to: [to],
       subject: 'Verifica tu correo en Restaurante NRF',
+      text: `Tu código de verificación de Restaurante NRF es ${code}. Vence en 10 minutos. Si no solicitaste este registro, ignora este mensaje.`,
       html,
     }),
   });
@@ -175,7 +185,7 @@ auth.post('/register/resend', rateLimit({ windowMs: 15 * 60 * 1000, limit: 6 }),
   const b = resendBody.parse(req.body);
   const [row] = await rows('SELECT ticket,email,payload_json,verified_at FROM registro_verificaciones WHERE ticket=? AND email=? LIMIT 1', [b.ticket, b.email]);
   if (!row || row.verified_at) throw new HttpError(404, 'No se encontró un registro pendiente para ese correo.');
-  const payload = JSON.parse(String(row.payload_json || '{}')) as { adminNombre?: string };
+  const payload = readRegistrationPayload(row.payload_json) as { adminNombre?: string };
   const verificationCode = code6();
   const codeHash = await bcrypt.hash(verificationCode, 10);
   await transaction(async (c) => {
@@ -199,7 +209,7 @@ auth.post('/register/verify', rateLimit({ windowMs: 15 * 60 * 1000, limit: 15 })
     throw new HttpError(400, 'Código incorrecto.');
   }
 
-  const payload = JSON.parse(String(pending.payload_json || '{}')) as {
+  const payload = readRegistrationPayload(pending.payload_json) as {
     empresaNombre: string;
     empresaTipo: string;
     ruc: string;

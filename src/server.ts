@@ -1,3 +1,4 @@
+import {startSaasPaymentWorker} from "./modules/superadmin/payphone-saas";
 import {startPushWorker} from './modules/push/worker';
 import { createServer } from 'node:http';
 import { app } from './app';
@@ -8,6 +9,7 @@ import {startMarketplaceWorker} from './modules/administracion/marketplace-worke
 import {startDanteSupportWorker} from './modules/dante/support-worker';
 let stopPush:()=>Promise<void>=async()=>{};
 let stopDante:()=>void=()=>{};
+let stopSaas:()=>void=()=>{};
 let stopMarketplace:()=>void=()=>{};
 const server = createServer(app);
 const io = sockets(server);
@@ -16,6 +18,7 @@ async function start() {
     stopPush=await startPushWorker();
     stopMarketplace=startMarketplaceWorker();
     stopDante=startDanteSupportWorker();
+    stopSaas=startSaasPaymentWorker();
     server.listen(env.PORT, env.HOST, () => console.log(`Restaurante NRF C01: http://${env.HOST}:${env.PORT}`));
 }
 start().catch((e) => {
@@ -27,6 +30,7 @@ function stop() {
     closing = true;
     stopMarketplace();
     stopDante();
+    stopSaas();
     io.close(() => {
         void stopPush().then(()=>pool.end()).finally(() => process.exit(0));
     });
