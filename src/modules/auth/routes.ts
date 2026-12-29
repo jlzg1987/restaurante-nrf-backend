@@ -1,13 +1,12 @@
-import {crearSucursalConBodega} from '../administracion/sucursal-alta';
 import { randomInt, randomUUID } from 'node:crypto';
 import { Router } from 'express';
-import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
+import type { RowDataPacket } from 'mysql2/promise';
 import bcrypt from 'bcryptjs';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
-import { insert, rows, transaction } from '../../database/pool';
+import { rows, transaction } from '../../database/pool';
 import { authenticate, token } from '../../middlewares/auth';
-import { permissions } from '../administracion/permissions';
+import { readRegistrationPayload, verifyRegistration } from './registro-verificacion';
 import { HttpError } from '../../shared/errors';
 import { env } from '../../config/env';
 
@@ -48,41 +47,12 @@ const resendBody = z.object({
   email: z.string().email().max(254).transform((v) => v.toLowerCase()),
 });
 
-function slugify(value: string) {
-  return value
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 88) || 'empresa';
-}
-
-async function uniqueSlug(c: PoolConnection, base: string) {
-  let slug = base;
-  let i = 2;
-  for (;;) {
-    const [hit] = await c.execute<RowDataPacket[]>('SELECT 1 FROM empresas WHERE slug=? LIMIT 1', [slug]);
-    if (!hit.length) return slug;
-    slug = `${base}-${i++}`.slice(0, 100);
-  }
-}
-
 function code6() {
   return String(randomInt(0, 1000000)).padStart(6, '0');
 }
 
 function digitsOnly(value: string) {
   return value.replace(/\D/g, '');
-}
-
-function readRegistrationPayload(value: unknown): Record<string, unknown> {
-  const raw = Buffer.isBuffer(value) ? value.toString('utf8') : value;
-  const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
-  if (!data || typeof data !== 'object' || Array.isArray(data)) {
-    throw new Error('Formato de registro inválido');
-  }
-  return data as Record<string, unknown>;
 }
 
 async function sendVerificationEmail(to: string, name: string, code: string) {
@@ -121,13 +91,6 @@ async function sendVerificationEmail(to: string, name: string, code: string) {
 
 function escapeHtml(value: string) {
   return value.replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' }[m] as string));
-}
-
-async function seedPermissions(c: PoolConnection, empresaId: string, rolId: string) {
-  for (const p of permissions) {
-    await c.execute('INSERT INTO permisos(codigo) VALUES(?) ON DUPLICATE KEY UPDATE codigo=codigo', [p]);
-    await c.execute('INSERT INTO roles_permisos(empresa_id,rol_id,permiso_id) SELECT ?,?,id FROM permisos WHERE codigo=?', [empresaId, rolId, p]);
-  }
 }
 
 auth.post('/login', rateLimit({ windowMs: 15 * 60 * 1000, limit: 15 }), async (req, res) => {
@@ -183,66 +146,42 @@ auth.post('/register/start', rateLimit({ windowMs: 15 * 60 * 1000, limit: 10 }),
 
 auth.post('/register/resend', rateLimit({ windowMs: 15 * 60 * 1000, limit: 6 }), async (req, res) => {
   const b = resendBody.parse(req.body);
-  const [row] = await rows('SELECT ticket,email,payload_json,verified_at FROM registro_verificaciones WHERE ticket=? AND email=? LIMIT 1', [b.ticket, b.email]);
-  if (!row || row.verified_at) throw new HttpError(404, 'No se encontró un registro pendiente para ese correo.');
-  const payload = readRegistrationPayload(row.payload_json) as { adminNombre?: string };
   const verificationCode = code6();
   const codeHash = await bcrypt.hash(verificationCode, 10);
-  await transaction(async (c) => {
+  const payload = await transaction(async (c) => {
+    const [records] = await c.execute<RowDataPacket[]>('SELECT email,CAST(payload_json AS CHAR CHARACTER SET utf8mb4) AS payload_json,verified_at FROM registro_verificaciones WHERE ticket=? AND email=? FOR UPDATE', [b.ticket, b.email]);
+    const row = records[0];
+    if (!row || row.verified_at) throw new HttpError(404, 'No se encontró un registro pendiente para ese correo.');
+    const data = readRegistrationPayload(row.payload_json, String(row.email));
     await c.execute('UPDATE registro_verificaciones SET code_hash=?, intentos=0, expires_at=DATE_ADD(UTC_TIMESTAMP(6), INTERVAL 10 MINUTE), sent_at=UTC_TIMESTAMP(6) WHERE ticket=?', [codeHash, b.ticket]);
+    return data;
   });
-  await sendVerificationEmail(b.email, payload.adminNombre || 'Administrador', verificationCode);
+  await sendVerificationEmail(b.email, payload.adminNombre, verificationCode);
   res.json({ ok: true, message: 'Código reenviado.' });
 });
 
 auth.post('/register/verify', rateLimit({ windowMs: 15 * 60 * 1000, limit: 15 }), async (req, res) => {
   const b = verifyBody.parse(req.body);
-  const [pending] = await rows('SELECT ticket,email,payload_json,code_hash,intentos,expires_at,verified_at FROM registro_verificaciones WHERE ticket=? LIMIT 1', [b.ticket]);
-  if (!pending || pending.verified_at) throw new HttpError(404, 'El registro pendiente no existe o ya fue utilizado.');
-  if (new Date(String(pending.expires_at)).getTime() < Date.now()) throw new HttpError(410, 'El código venció. Solicita uno nuevo.');
-  if (Number(pending.intentos || 0) >= 5) throw new HttpError(429, 'Se agotaron los intentos permitidos. Solicita un nuevo código.');
-  const valid = await bcrypt.compare(b.code, String(pending.code_hash));
-  if (!valid) {
-    await transaction(async (c) => {
-      await c.execute('UPDATE registro_verificaciones SET intentos=intentos+1 WHERE ticket=?', [b.ticket]);
+  let stage = 'iniciar_transaccion';
+  const reference = randomUUID();
+  try {
+    const result = await transaction(async (c) => {
+      const value = await verifyRegistration(c, b, (name) => { stage = name; });
+      stage = 'confirmar_transaccion';
+      return value;
     });
-    throw new HttpError(400, 'Código incorrecto.');
+    if (!result.ok) throw new HttpError(400, 'Código incorrecto.');
+    stage = 'generar_sesion';
+    res.json({ ok: true, token: token(result.usuarioId), usuario: { id: result.usuarioId, nombre: result.nombre, email: result.email }, empresaId: result.empresaId, sucursalId: result.sucursalId });
+  } catch (error) {
+    if (error instanceof HttpError) {
+      if (error.status === 422) console.warn('registro.verificar', { reference, stage, status: 422 });
+      throw error;
+    }
+    const e = error as { code?: string; name?: string; errno?: number; sqlState?: string };
+    // Never log payload, OTP, SQL parameters, email, password hashes or error messages.
+    console.error('registro.verificar', { reference, stage, code: e.code || e.name, errno: e.errno, sqlState: e.sqlState });
+    if (e.code === 'ER_DUP_ENTRY') throw new HttpError(409, 'Registro duplicado. Si ya tienes una cuenta, inicia sesión.');
+    throw new HttpError(500, 'No se pudo completar el registro. Referencia: ' + reference);
   }
-
-  const payload = readRegistrationPayload(pending.payload_json) as {
-    empresaNombre: string;
-    empresaTipo: string;
-    ruc: string;
-    sucursalNombre: string;
-    direccion: string;
-    adminNombre: string;
-    email: string;
-    telefono: string;
-    passwordHash: string;
-    aceptaTerminos: boolean;
-    aceptaPrivacidad: boolean;
-    ip: string | null;
-    userAgent: string | null;
-  };
-
-  const result = await transaction(async (c) => {
-    const [dupe] = await c.execute<RowDataPacket[]>('SELECT 1 FROM usuarios WHERE email=? LIMIT 1', [payload.email]);
-    if (dupe.length) throw new HttpError(409, 'Ese correo ya fue registrado.');
-
-    const empresaSlug = await uniqueSlug(c, slugify(payload.empresaNombre));
-    const empresaId = await insert(c, 'INSERT INTO empresas(nombre,ruc,slug) VALUES(?,?,?)', [payload.empresaNombre, payload.ruc || null, empresaSlug]);
-    const {sucursalId,bodegaId} = await crearSucursalConBodega(c, empresaId, payload.sucursalNombre, payload.direccion || null);
-    const usuarioId = await insert(c, 'INSERT INTO usuarios(nombre,email,password_hash) VALUES(?,?,?)', [payload.adminNombre, payload.email, payload.passwordHash]);
-    const miembroId = await insert(c, 'INSERT INTO miembros(empresa_id,usuario_id) VALUES(?,?)', [empresaId, usuarioId]);
-    const rolId = await insert(c, 'INSERT INTO roles(empresa_id,nombre,descripcion) VALUES(?,?,?)', [empresaId, 'Administrador', `Rol inicial de ${payload.empresaTipo || 'Restaurante'}`]);
-    await seedPermissions(c, empresaId, rolId);
-    await c.execute('INSERT INTO miembros_roles(empresa_id,miembro_id,rol_id,sucursal_id) VALUES(?,?,?,?)', [empresaId, miembroId, rolId, sucursalId]);
-    await c.execute('INSERT INTO configuraciones(empresa_id,sucursal_id,clave,valor) VALUES(?,?,?,CAST(? AS JSON))', [empresaId, sucursalId, 'registro_inicial', JSON.stringify({ empresaTipo: payload.empresaTipo, telefono: payload.telefono, verificadoCorreo: true })]);
-    await c.execute('INSERT INTO consentimientos_legales (empresa_id,usuario_id,tipo,version,ip,user_agent) VALUES (?,?,?,?,?,?),(?,?,?,?,?,?)', [empresaId, usuarioId, 'terminos', '1.0', payload.ip, payload.userAgent, empresaId, usuarioId, 'privacidad', '1.0', payload.ip, payload.userAgent]);
-    await c.execute('INSERT INTO auditoria (empresa_id,sucursal_id,miembro_id,accion,entidad,entidad_id,nuevo,motivo) VALUES (?,?,?,?,?,?,?,?)', [empresaId, sucursalId, miembroId, 'registro.publico', 'empresas', empresaId, JSON.stringify({ empresa: payload.empresaNombre, email: payload.email, empresaTipo: payload.empresaTipo, bodegaId }), 'Registro inicial desde la web pública']);
-    await c.execute('UPDATE registro_verificaciones SET verified_at=UTC_TIMESTAMP(6) WHERE ticket=?', [b.ticket]);
-    return { empresaId, sucursalId, usuarioId, nombre: payload.adminNombre, email: payload.email };
-  });
-
-  res.json({ ok: true, token: token(result.usuarioId), usuario: { id: result.usuarioId, nombre: result.nombre, email: result.email }, empresaId: result.empresaId, sucursalId: result.sucursalId });
 });
